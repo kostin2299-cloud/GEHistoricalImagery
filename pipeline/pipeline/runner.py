@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -53,12 +54,10 @@ def _parse_imagery_date(value: Any) -> str | None:
         return date.fromisoformat(text[:10]).strftime("%Y/%m/%d")
     except ValueError:
         pass
-    for fmt in ("%Y/%m/%d",):
-        try:
-            return datetime.strptime(text, fmt).strftime("%Y/%m/%d")
-        except ValueError:
-            continue
-    return None
+    try:
+        return datetime.strptime(text, "%Y/%m/%d").strftime("%Y/%m/%d")
+    except ValueError:
+        return None
 
 def enqueue_geojson_dates(conn, geojson_path: Path, area: dict[str, Any],
                           provider: str, max_dates: int | None = None) -> int:
@@ -92,6 +91,37 @@ def enqueue_geojson_dates(conn, geojson_path: Path, area: dict[str, Any],
         )
     conn.commit()
     return len(selected_dates)
+
+def _run_availability_with_retry(command: list[str], output: Path,
+                                 provider: str, config: dict[str, Any]) -> dict[str, Any]:
+    default_attempts = 3 if provider == "Wayback" else 1
+    attempts = max(1, int(config.get("discovery_retries", default_attempts)))
+    delay = max(0, int(config.get("discovery_retry_delay_seconds", 60)))
+    last_error: Exception | None = None
+
+    for attempt in range(1, attempts + 1):
+        output.unlink(missing_ok=True)
+        try:
+            subprocess.run(
+                command, check=True,
+                timeout=int(config.get("availability_timeout_seconds", 1800)),
+            )
+            if not output.is_file():
+                raise RuntimeError("CLI completed without creating the availability GeoJSON")
+            data = json.loads(output.read_text(encoding="utf-8"))
+            if data.get("type") != "FeatureCollection" or not isinstance(data.get("features"), list):
+                raise RuntimeError("Availability output is not a valid GeoJSON FeatureCollection")
+            if not data["features"]:
+                raise RuntimeError("Availability GeoJSON contains no dated imagery features")
+            return data
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+            last_error = exc
+            if attempt < attempts:
+                print(f"{provider} availability attempt {attempt}/{attempts} failed: {exc}; retrying in {delay}s")
+                if delay:
+                    time.sleep(delay)
+
+    raise RuntimeError(f"{provider} availability failed after {attempts} attempt(s): {last_error}")
 
 def run_discovery(config_path: str) -> None:
     config_file = Path(config_path).resolve()
@@ -135,15 +165,15 @@ def run_discovery(config_path: str) -> None:
                 )
                 conn.commit()
                 try:
-                    subprocess.run(command, check=True)
+                    data = _run_availability_with_retry(command, output, provider_value, config)
                     count = enqueue_geojson_dates(conn, output, area, provider_value, max_dates)
                     conn.execute(
                         """UPDATE discovery_runs SET status='completed', error=NULL
                         WHERE area_id=? AND provider=? AND min_date=? AND max_date=?""", params
                     )
                     conn.commit()
-                    print(f"Discovered: {area['name']} / {provider_value}; {count} date(s) queued")
-                except (OSError, subprocess.CalledProcessError, ValueError, json.JSONDecodeError) as exc:
+                    print(f"Discovered: {area['name']} / {provider_value}; {len(data['features'])} feature(s), {count} date(s) queued")
+                except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
                     conn.execute(
                         """UPDATE discovery_runs SET status='failed', error=?
                         WHERE area_id=? AND provider=? AND min_date=? AND max_date=?""",
@@ -201,11 +231,14 @@ def run_downloads(config_path: str, max_jobs: int | None = None) -> None:
             dump_db = dump_db_root / f"job-{job['id']}.sqlite"
             command = build_dump_args(config, payload, job_dir, dump_db)
             try:
-                subprocess.run(command, check=True)
+                subprocess.run(
+                    command, check=True,
+                    timeout=int(config.get("download_timeout_seconds", 3600)),
+                )
                 tile_count = _count_image_files(job_dir)
                 finish_job(conn, job["id"], str(job_dir), tile_count)
                 print(f"Job {job['id']}: {tile_count} image tile(s) saved to {job_dir}")
-            except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
                 fail_job(conn, job["id"], str(exc), config.get("max_attempts", 5))
                 print(f"ERROR downloading job {job['id']}: {exc}")
             processed += 1
