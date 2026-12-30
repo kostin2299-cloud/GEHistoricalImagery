@@ -49,26 +49,36 @@ def _parse_imagery_date(value: Any) -> str | None:
         except (ValueError, TypeError):
             return None
     text = str(value).strip()
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S"):
+    try:
+        return date.fromisoformat(text[:10]).strftime("%Y/%m/%d")
+    except ValueError:
+        pass
+    for fmt in ("%Y/%m/%d",):
         try:
-            return datetime.strptime(text[:19], fmt).strftime("%Y/%m/%d")
+            return datetime.strptime(text, fmt).strftime("%Y/%m/%d")
         except ValueError:
             continue
     return None
 
-def enqueue_geojson_dates(conn, geojson_path: Path, area: dict[str, Any], provider: str) -> int:
+def enqueue_geojson_dates(conn, geojson_path: Path, area: dict[str, Any],
+                          provider: str, max_dates: int | None = None) -> int:
     if not geojson_path.exists():
         return 0
     data = json.loads(geojson_path.read_text(encoding="utf-8"))
-    features = data.get("features", [])
     dates: set[str] = set()
-    for feature in features:
+    for feature in data.get("features", []):
         props = feature.get("properties") or {}
         imagery_date = _parse_imagery_date(props.get("image_date"))
         if imagery_date:
             dates.add(imagery_date)
 
-    for imagery_date in sorted(dates):
+    selected_dates = sorted(dates)
+    if max_dates is not None:
+        if max_dates < 1:
+            raise ValueError("max_dates_per_area_provider must be at least 1")
+        selected_dates = selected_dates[-max_dates:]
+
+    for imagery_date in selected_dates:
         payload = {
             "area": area,
             "provider": _provider_value(provider),
@@ -81,7 +91,7 @@ def enqueue_geojson_dates(conn, geojson_path: Path, area: dict[str, Any], provid
             payload_json=json.dumps(payload, separators=(",", ":")),
         )
     conn.commit()
-    return len(dates)
+    return len(selected_dates)
 
 def run_discovery(config_path: str) -> None:
     config_file = Path(config_path).resolve()
@@ -90,6 +100,7 @@ def run_discovery(config_path: str) -> None:
     output_dir = (base / config.get("output_dir", "data/discovery")).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     db_path = (base / config.get("database", "data/pipeline.sqlite")).resolve()
+    max_dates = config.get("max_dates_per_area_provider")
 
     with connect(db_path) as conn:
         for area in config["areas"]:
@@ -114,8 +125,8 @@ def run_discovery(config_path: str) -> None:
                     WHERE area_id=? AND provider=? AND min_date=? AND max_date=?""", params
                 ).fetchone()
                 if existing and existing["status"] == "completed" and output.exists():
-                    count = enqueue_geojson_dates(conn, output, area, provider_value)
-                    print(f"Already discovered: {area['name']} / {provider_value}; {count} date(s)")
+                    count = enqueue_geojson_dates(conn, output, area, provider_value, max_dates)
+                    print(f"Already discovered: {area['name']} / {provider_value}; {count} date(s) queued")
                     continue
 
                 conn.execute(
@@ -125,13 +136,13 @@ def run_discovery(config_path: str) -> None:
                 conn.commit()
                 try:
                     subprocess.run(command, check=True)
-                    count = enqueue_geojson_dates(conn, output, area, provider_value)
+                    count = enqueue_geojson_dates(conn, output, area, provider_value, max_dates)
                     conn.execute(
                         """UPDATE discovery_runs SET status='completed', error=NULL
                         WHERE area_id=? AND provider=? AND min_date=? AND max_date=?""", params
                     )
                     conn.commit()
-                    print(f"Discovered: {area['name']} / {provider_value}; {count} date(s)")
+                    print(f"Discovered: {area['name']} / {provider_value}; {count} date(s) queued")
                 except (OSError, subprocess.CalledProcessError, ValueError, json.JSONDecodeError) as exc:
                     conn.execute(
                         """UPDATE discovery_runs SET status='failed', error=?
@@ -157,7 +168,13 @@ def build_dump_args(config: dict[str, Any], payload: dict[str, Any],
     _append_aoi_args(command, payload["area"])
     return command
 
+def _count_image_files(directory: Path) -> int:
+    image_suffixes = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+    return sum(1 for path in directory.rglob("*") if path.is_file() and path.suffix.lower() in image_suffixes)
+
 def run_downloads(config_path: str, max_jobs: int | None = None) -> None:
+    if max_jobs is not None and max_jobs < 1:
+        raise ValueError("max_jobs must be at least 1")
     config_file = Path(config_path).resolve()
     config = json.loads(config_file.read_text(encoding="utf-8"))
     base = config_file.parent
@@ -185,8 +202,9 @@ def run_downloads(config_path: str, max_jobs: int | None = None) -> None:
             command = build_dump_args(config, payload, job_dir, dump_db)
             try:
                 subprocess.run(command, check=True)
-                finish_job(conn, job["id"], str(job_dir))
-                print(f"Downloaded job {job['id']} to {job_dir}")
+                tile_count = _count_image_files(job_dir)
+                finish_job(conn, job["id"], str(job_dir), tile_count)
+                print(f"Job {job['id']}: {tile_count} image tile(s) saved to {job_dir}")
             except (OSError, subprocess.CalledProcessError, ValueError) as exc:
                 fail_job(conn, job["id"], str(exc), config.get("max_attempts", 5))
                 print(f"ERROR downloading job {job['id']}: {exc}")
