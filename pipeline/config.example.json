@@ -1,0 +1,18 @@
+{
+  "availability_command": "../path/to/GEHistoricalImagery",
+  "database": "data/pipeline.sqlite",
+  "output_dir": "data/discovery",
+  "min_date": "2026/11/01",
+  "max_date": "2026/12/01",
+  "zoom": 16,
+  "concurrent_download": 2,
+  "providers": ["Keyhole", "Wayback"],
+  "areas": [
+    {
+      "id": "san-diego-pilot",
+      "name": "San Diego County pilot rectangle",
+      "lower_left": "32.5343,-117.1250",
+      "upper_right": "33.1143,-116.0800"
+    }
+  ]
+}
