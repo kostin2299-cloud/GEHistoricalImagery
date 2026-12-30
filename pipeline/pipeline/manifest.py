@@ -6,7 +6,7 @@ from pathlib import Path
 
 FIELDS = [
     "job_id", "area_id", "area_name", "provider", "imagery_date",
-    "region_key", "status", "attempts", "output_path", "error"
+    "region_key", "status", "attempts", "downloaded_tiles", "output_path", "error"
 ]
 
 def export_manifest(db_path: str, output_path: str) -> int:
@@ -17,7 +17,7 @@ def export_manifest(db_path: str, output_path: str) -> int:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             """SELECT id AS job_id, area_id, area_name, provider, imagery_date,
-            region_key, status, attempts, output_path, error
+            region_key, status, attempts, downloaded_tiles, output_path, error
             FROM download_jobs ORDER BY area_name, imagery_date, provider"""
         ).fetchall()
         writer = csv.DictWriter(fp, fieldnames=FIELDS)
