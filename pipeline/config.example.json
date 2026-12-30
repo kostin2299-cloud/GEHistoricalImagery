@@ -1,16 +1,19 @@
 {
   "availability_command": "../path/to/GEHistoricalImagery",
+  "dump_command": "../path/to/GEHistoricalImagery",
   "database": "data/pipeline.sqlite",
   "output_dir": "data/discovery",
+  "download_dir": "data/downloads",
+  "dump_db_dir": "data/dump-databases",
   "min_date": "2026/11/01",
-  "max_date": "2026/12/01",
+  "max_date": "2026/11/30",
   "zoom": 16,
-  "concurrent_download": 2,
-  "providers": ["Keyhole", "Wayback"],
+  "parallel": 2,
+  "providers": ["TM", "Wayback"],
   "areas": [
     {
       "id": "san-diego-pilot",
-      "name": "San Diego County pilot rectangle",
+      "name": "San Diego County pilot rectangle (approximate test AOI)",
       "lower_left": "32.5343,-117.1250",
       "upper_right": "33.1143,-116.0800"
     }
