@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -41,7 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON download_jobs(status, id);
 def connect(db_path: str | Path) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     return conn
@@ -57,16 +56,18 @@ def enqueue_job(conn: sqlite3.Connection, *, area_id: str, area_name: str,
     )
 
 def claim_jobs(conn: sqlite3.Connection, limit: int = 1) -> list[sqlite3.Row]:
+    if limit < 1:
+        raise ValueError("limit must be at least 1")
+    conn.execute("BEGIN IMMEDIATE")
     rows = conn.execute(
-        "SELECT * FROM download_jobs WHERE status IN ('pending','retry') "
-        "ORDER BY id LIMIT ?", (limit,)
+        "SELECT * FROM download_jobs WHERE status IN ('pending','retry') ORDER BY id LIMIT ?",
+        (limit,),
     ).fetchall()
-    ids = [row["id"] for row in rows]
-    if ids:
+    if rows:
         conn.executemany(
             "UPDATE download_jobs SET status='running', attempts=attempts+1, "
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            [(job_id,) for job_id in ids],
+            [(row["id"],) for row in rows],
         )
     conn.commit()
     return rows
@@ -86,3 +87,13 @@ def fail_job(conn: sqlite3.Connection, job_id: int, error: str, max_attempts: in
         (status, error[:4000], job_id),
     )
     conn.commit()
+
+def recover_stale_jobs(conn: sqlite3.Connection, older_than_minutes: int = 60) -> int:
+    cursor = conn.execute(
+        """UPDATE download_jobs SET status='retry', error='Recovered after interrupted worker',
+        updated_at=CURRENT_TIMESTAMP
+        WHERE status='running' AND updated_at < datetime('now', ?)""",
+        (f"-{older_than_minutes} minutes",),
+    )
+    conn.commit()
+    return cursor.rowcount
