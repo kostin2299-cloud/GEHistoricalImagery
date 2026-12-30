@@ -1,4 +1,4 @@
-name: Pipeline tests
+name: Pipeline tests and live pilot
 
 on:
   push:
@@ -12,8 +12,11 @@ on:
       - "pipeline/**"
       - ".github/workflows/pipeline-tests.yml"
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  unit-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,3 +27,102 @@ jobs:
         run: python -m pip install -e ./pipeline
       - name: Run unit tests
         run: python -m unittest discover -s pipeline/tests -v
+
+  san-diego-live-pilot:
+    if: github.event_name == 'push'
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download upstream GEHistoricalImagery release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gehi"
+          curl --fail --location --retry 3 \
+            https://github.com/Mbucari/GEHistoricalImagery/releases/download/v0.7.1/GEHistoricalImagery.0.7.1-linux-x64.tar.gz \
+            --output "$RUNNER_TEMP/gehi.tar.gz"
+          tar -xzf "$RUNNER_TEMP/gehi.tar.gz" -C "$RUNNER_TEMP/gehi"
+          BIN="$(find "$RUNNER_TEMP/gehi" -type f -name GEHistoricalImagery | head -n 1)"
+          test -n "$BIN"
+          chmod +x "$BIN"
+          echo "GEHI_BIN=$BIN" >> "$GITHUB_ENV"
+          "$BIN" --help
+      - name: Install pipeline
+        run: python -m pip install -e ./pipeline
+      - name: Create bounded San Diego pilot configuration
+        shell: bash
+        run: |
+          mkdir -p pipeline/data
+          cat > pipeline/config.pilot.json <<EOF
+          {
+            "availability_command": "$GEHI_BIN",
+            "dump_command": "$GEHI_BIN",
+            "database": "data/pilot.sqlite",
+            "output_dir": "data/discovery",
+            "download_dir": "data/downloads",
+            "dump_db_dir": "data/dump-databases",
+            "min_date": "2024/01/01",
+            "max_date": "$(date -u +%Y/%m/%d)",
+            "zoom": 18,
+            "parallel": 2,
+            "max_attempts": 2,
+            "discovery_retries": 3,
+            "discovery_retry_delay_seconds": 60,
+            "max_dates_per_area_provider": 1,
+            "providers": ["TM", "Wayback"],
+            "areas": [{
+              "id": "san-diego-downtown-pilot",
+              "name": "San Diego downtown bounded pilot AOI",
+              "lower_left": "32.7150,-117.1650",
+              "upper_right": "32.7200,-117.1580"
+            }]
+          }
+          EOF
+      - name: Discover available dates
+        run: gehi-pipeline discover --config pipeline/config.pilot.json
+      - name: Confirm jobs were discovered
+        run: |
+          python - <<'PY'
+          import sqlite3
+          db = sqlite3.connect("pipeline/data/pilot.sqlite")
+          rows = db.execute("select provider, imagery_date, status from download_jobs order by provider").fetchall()
+          print("Discovered jobs:", rows)
+          if not rows:
+              raise SystemExit("No dated imagery jobs were discovered for the pilot AOI")
+          PY
+      - name: Download latest-date jobs
+        run: gehi-pipeline download --config pipeline/config.pilot.json --max-jobs 2
+      - name: Export manifest and verify saved tiles
+        run: |
+          gehi-pipeline manifest --db pipeline/data/pilot.sqlite --output pipeline/data/manifest.csv
+          python - <<'PY'
+          import csv
+          import sqlite3
+          db = sqlite3.connect("pipeline/data/pilot.sqlite")
+          rows = db.execute(
+              "select provider, imagery_date, status, downloaded_tiles, output_path from download_jobs order by provider"
+          ).fetchall()
+          for row in rows:
+              print(row)
+          total = sum(row[3] for row in rows)
+          if total < 1:
+              raise SystemExit("Pilot finished but no image tiles were saved")
+          with open("pipeline/data/manifest.csv", newline="", encoding="utf-8-sig") as f:
+              print("Manifest:", list(csv.DictReader(f)))
+          print(f"PASS: {total} tile(s) saved across {len(rows)} job(s)")
+          PY
+      - name: Upload pilot evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: san-diego-imagery-pilot
+          path: |
+            pipeline/data/
+            pipeline/config.pilot.json
+          if-no-files-found: warn
+          retention-days: 14
