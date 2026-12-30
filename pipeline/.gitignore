@@ -1,0 +1,8 @@
+# Local configuration and downloaded imagery data
+config.json
+config.pilot.json
+data/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
