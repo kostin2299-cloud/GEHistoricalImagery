@@ -58,6 +58,8 @@ def enqueue_job(conn: sqlite3.Connection, *, area_id: str, area_name: str,
 def claim_jobs(conn: sqlite3.Connection, limit: int = 1) -> list[sqlite3.Row]:
     if limit < 1:
         raise ValueError("limit must be at least 1")
+    # Commit any enqueue/discovery work before acquiring the write lock.
+    conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     rows = conn.execute(
         "SELECT * FROM download_jobs WHERE status IN ('pending','retry') ORDER BY id LIMIT ?",
