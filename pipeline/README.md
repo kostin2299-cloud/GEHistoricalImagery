@@ -1,64 +1,53 @@
 # US Historical Imagery Pipeline
 
-A small orchestration layer around the GEHistoricalImagery CLI. It tracks monthly discovery and download tasks in SQLite, writes a CSV manifest, and can upload completed artifacts to an S3-compatible bucket (for example, Wasabi).
-
-## Current scope
-
-- Define a monthly date window and one or more areas of interest (AOIs).
-- Invoke the upstream `GEHistoricalImagery` CLI availability command for each AOI/provider.
-- Persist discovered dated regions and download jobs in SQLite.
-- Retry failed jobs without losing completed work.
-- Export a CSV manifest.
-- Optionally upload completed files to an S3-compatible object store.
-
-The pipeline deliberately does not assume that scanning one point or one county proves nationwide completeness. Nationwide coverage requires a verified county/territory boundary dataset and a pilot validation pass.
+A small orchestration layer around the GEHistoricalImagery .NET CLI. It runs monthly availability discovery, creates idempotent exact-date download jobs in SQLite, retries failures, and exports a CSV manifest.
 
 ## Requirements
 
 - Python 3.11+
 - A working build of GEHistoricalImagery (the .NET CLI)
-- For S3 uploads: `pip install -e '.[s3]'`
+- Optional S3 upload dependency: pip install -e '.[s3]'
 
-## Quick start
+## Install
 
-1. Copy `config.example.json` to `config.json` and edit the paths and AOIs.
-2. Run discovery:
+From this directory:
 
-   ```bash
-   python -m pipeline.cli discover --config config.json
-   ```
+    python -m pip install -e .
 
-3. Review the generated jobs:
+Copy config.example.json to config.json. Set both availability_command and dump_command to the path of the compiled GEHistoricalImagery executable.
 
-   ```bash
-   python -m pipeline.cli status --db data/pipeline.sqlite
-   ```
+## Commands
 
-4. Export the manifest:
+Run availability discovery for every configured AOI and provider:
 
-   ```bash
-   python -m pipeline.cli manifest --db data/pipeline.sqlite --output data/manifest.csv
-   ```
+    gehi-pipeline discover --config config.json
 
-## Configuration
+Run queued exact-date tile dumps:
 
-`availability_command` must point to the compiled CLI executable or wrapper. The runner executes the documented `availability` verb and saves the GeoJSON output per AOI/provider.
+    gehi-pipeline download --config config.json
 
-Example AOI uses a small test rectangle around San Diego County's central urban area. It is a pilot geometry, **not** the full county boundary. Replace it with an authoritative polygon before interpreting results at county scale.
+Limit one run to a fixed number of download jobs:
 
-## Environment for S3
+    gehi-pipeline download --config config.json --max-jobs 2
 
-Set these variables; do not commit credentials:
+Check progress and export the manifest:
 
-- `S3_ENDPOINT_URL` (Wasabi endpoint for your bucket's region)
-- `S3_BUCKET`
-- `AWS_ACCESS_KEY_ID`
-- `AWS_SECRET_ACCESS_KEY`
-- optionally `AWS_DEFAULT_REGION`
+    gehi-pipeline status --db data/pipeline.sqlite
+    gehi-pipeline manifest --db data/pipeline.sqlite --output data/manifest.csv
 
-## Important data caveats
+## AOI configuration
 
-- Google Earth historical imagery and Esri World Imagery Wayback are separate providers with separate dates and coverage.
-- A date range filters available imagery dates; availability is not the same as guaranteeing all newly captured imagery in a region.
-- Resolution and provider metadata must be taken from the upstream output/source metadata where actually available; the pipeline must not fabricate them.
-- The initial pilot should compare the CLI results against a manual review before enabling nationwide monthly runs.
+An AOI can be defined with a region_file (KML/KMZ accepted by the upstream CLI), or with lower_left and upper_right coordinates. The San Diego example is an approximate pilot rectangle, not an official County boundary. Replace it with an authoritative county polygon before county-level reporting.
+
+## Important behavior and limitations
+
+- Provider identifiers must be TM (Google Earth Time Machine) or Wayback (Esri World Imagery Wayback).
+- Discovery uses the upstream availability verb and consumes its GeoJSON image_date attribute.
+- Download jobs use the upstream dump verb with --date-match Exact. That prevents silently substituting nearby dates for the requested capture date.
+- Each queued task is one AOI/provider/date. The upstream dump writes individual image tiles and a SQLite dump database.
+- This is a pilot orchestrator, not proof of complete nationwide coverage. Full-US operation requires an authoritative boundary dataset for all counties and territories, validation of date semantics, rate/concurrency tuning, storage upload integration, and a benchmark of actual data volume.
+- Image resolution is not currently inferred. Only metadata emitted by the source should be reported; no resolution value is fabricated.
+
+## Optional S3-compatible storage
+
+The pipeline.storage.upload_file helper supports Wasabi-compatible S3 endpoints. Set S3_ENDPOINT_URL, S3_BUCKET, AWS_ACCESS_KEY_ID, and AWS_SECRET_ACCESS_KEY in the runtime environment. Credentials must never be committed. Automated recursive upload and retention policy are not yet wired into the CLI.
