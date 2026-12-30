@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS download_jobs (
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
     output_path TEXT,
+    downloaded_tiles INTEGER NOT NULL DEFAULT 0,
     error TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -43,6 +44,10 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(download_jobs)")}
+    if "downloaded_tiles" not in columns:
+        conn.execute("ALTER TABLE download_jobs ADD COLUMN downloaded_tiles INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
     return conn
 
 def enqueue_job(conn: sqlite3.Connection, *, area_id: str, area_name: str,
@@ -58,7 +63,6 @@ def enqueue_job(conn: sqlite3.Connection, *, area_id: str, area_name: str,
 def claim_jobs(conn: sqlite3.Connection, limit: int = 1) -> list[sqlite3.Row]:
     if limit < 1:
         raise ValueError("limit must be at least 1")
-    # Commit any enqueue/discovery work before acquiring the write lock.
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     rows = conn.execute(
@@ -74,10 +78,13 @@ def claim_jobs(conn: sqlite3.Connection, limit: int = 1) -> list[sqlite3.Row]:
     conn.commit()
     return rows
 
-def finish_job(conn: sqlite3.Connection, job_id: int, output_path: str) -> None:
+def finish_job(conn: sqlite3.Connection, job_id: int, output_path: str,
+               downloaded_tiles: int = 1) -> None:
+    status = "completed" if downloaded_tiles > 0 else "no_data"
     conn.execute(
-        "UPDATE download_jobs SET status='completed', output_path=?, error=NULL, "
-        "updated_at=CURRENT_TIMESTAMP WHERE id=?", (output_path, job_id)
+        "UPDATE download_jobs SET status=?, output_path=?, downloaded_tiles=?, error=NULL, "
+        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (status, output_path, downloaded_tiles, job_id),
     )
     conn.commit()
 
